@@ -166,11 +166,30 @@ def parse_one_pdf(pdf_path):
                     # 优先用订单页文字里自带的 tracking；
                     # 如果这页是空白模板没有 tracking，就用前一张标签页图片解出来的号码兜底
                     final_tracking = tracking_from_text or pending_tracking
-                    orders[oid] = {
-                        'items': items,
-                        'tracking': final_tracking,
-                        'qty_total': qty_total,
-                    }
+
+                    if oid in orders:
+                        # 【修复】同一个 Order ID 已经出现过 —— 说明商品行太多，
+                        # 这个订单的详情被拆成了好几页 PDF，而每一页的页脚
+                        # （Buyer ID 那一行）也印着 "Order ID:"，所以续页会
+                        # 被再次判定为订单页，重新解析一次。
+                        # 原来的写法是 orders[oid] = {...} 整体覆盖，续页上
+                        # 通常没有 "Tracking number:" 字样、也没有 "Qty Total:"，
+                        # 于是第一页解出来的 tracking 会被续页的空值冲掉，
+                        # 导致这单最终显示"无 tracking"。
+                        # 这里改成合并：商品行拼接，tracking / qty_total
+                        # 谁非空(非零)就采用谁，不用空值覆盖已有的有效值。
+                        existing = orders[oid]
+                        existing['items'] = sorted(existing['items'] + items)
+                        if qty_total:
+                            existing['qty_total'] = qty_total
+                        if final_tracking:
+                            existing['tracking'] = final_tracking
+                    else:
+                        orders[oid] = {
+                            'items': items,
+                            'tracking': final_tracking,
+                            'qty_total': qty_total,
+                        }
                 pending_tracking = None  # 配对完就清空，避免误用到下一单
             else:
                 # 标签页（没有 "Order ID:" 文字，通常就是纯图片）
