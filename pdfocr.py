@@ -1,53 +1,47 @@
 import os
 import re
 import glob
+import threading
+import queue
 import pdfplumber
 import pytesseract
 from dotenv import load_dotenv
 from openpyxl import Workbook
 from pyzbar.pyzbar import decode as decode_barcode
 
-# ====== 从 .env 读取本地路径配置 ======
-# 把下面这些变量填到脚本同目录下的 .env 文件里，不要写死在代码里。
-#
-# 输入 PDF 支持两种填法，二选一：
-#   IN_DIR   —— 一个文件夹路径，脚本会自动处理该文件夹下所有 .pdf 文件
-#   IN_PATHS —— 多个 PDF 路径，用英文分号 ; 隔开
-# 两个都填的话优先用 IN_DIR。
-#
-# 需要的变量：TESSERACT_CMD, (IN_DIR 或 IN_PATHS), OUT_PATH, XLSX_PATH
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+# ====== Windows high-DPI support ======
+# tkinter doesn't declare itself "high-DPI aware" by default, so Windows treats
+# the whole window as a low-resolution bitmap and stretches it to match the
+# display's scaling factor (e.g. 125%/150%), which is what makes it look blurry.
+# Telling Windows "I'll handle scaling myself" before the window is created
+# makes it render at the display's real resolution instead - fonts and buttons
+# come out crisp.
+# Only applies on Windows; macOS/Linux skip this block (wrapped in try/except
+# so it never breaks the app on other platforms).
+if os.name == 'nt':
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()  # fallback for older Windows
+        except Exception:
+            pass
+
+# ====== Optional defaults from .env ======
+# Every field in the GUI can be changed on the fly - .env is only there to
+# pre-fill defaults so you don't have to re-select them every time.
+# If you want that, create a .env file next to this script with:
+# TESSERACT_CMD / OUT_DIR / OUT_NAME
 load_dotenv()
 
-TESSERACT_CMD = os.getenv('TESSERACT_CMD')
-IN_DIR = os.getenv('IN_DIR')
-IN_PATHS = os.getenv('IN_PATHS')
-OUT_PATH = os.getenv('OUT_PATH')
-XLSX_PATH = os.getenv('XLSX_PATH')
-
-missing = [k for k, v in {
-    'TESSERACT_CMD': TESSERACT_CMD,
-    'OUT_PATH': OUT_PATH,
-    'XLSX_PATH': XLSX_PATH,
-}.items() if not v]
-if missing:
-    raise RuntimeError(
-        f"缺少 .env 配置项：{', '.join(missing)}。"
-        f"请在脚本同目录下创建 .env 文件并填写这些变量。"
-    )
-
-if IN_DIR:
-    pdf_files = sorted(glob.glob(os.path.join(IN_DIR, '*.pdf')))
-elif IN_PATHS:
-    pdf_files = [p.strip() for p in IN_PATHS.split(';') if p.strip()]
-else:
-    raise RuntimeError(
-        "请在 .env 里填写 IN_DIR（PDF 所在文件夹）或 IN_PATHS（多个 PDF 路径，用 ; 分隔）之一。"
-    )
-
-if not pdf_files:
-    raise RuntimeError("没有找到任何待处理的 PDF，请检查 IN_DIR / IN_PATHS 配置是否正确。")
-
-pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+DEFAULT_TESSERACT_CMD = os.getenv('TESSERACT_CMD', '')
+DEFAULT_OUT_DIR = os.getenv('OUT_DIR', '')
+DEFAULT_OUT_NAME = os.getenv('OUT_NAME', 'tracking_result')
 # ============================
 
 
@@ -56,17 +50,18 @@ GS1_ZIP_PREFIX = re.compile(r'^420\d{5}')
 
 def extract_tracking_from_str(s: str):
     """
-    从任意字符串里提取最可能的 tracking number。
-    1) 先把数字之间的空白/换行去掉——人眼可读的 tracking 号常按 4 位一组打印，
-       比如 "9200 1903 9354 9016 0317 77"，原来直接用 \\d+ findall 会被这些
-       空格拆成一堆 4 位、2 位的短数字，永远凑不够 15 位，导致 OCR 兜底
-       永远失败。
-    2) decode_barcode() 直接扫码拿到的原始数据有时会带 "420" + 5 位目的地
-       邮编 这个 GS1 前缀，比如 "420543029200190393549016031999"，
-       "42054302" = 420 + 邮编 54302，后面 "9200190393549016031999" 才是
-       真正的 tracking number。原来直接取"最长的一串数字"会把前缀也当成
-       tracking 的一部分，导致号码多出 8 位。这里先把这种前缀剥掉，再按
-       长度筛选。
+    Pull the most likely tracking number out of an arbitrary string.
+    1) Strip whitespace/newlines between digits first - human-readable tracking
+       numbers are often printed in groups of 4, e.g. "9200 1903 9354 9016
+       0317 77". Running \\d+ findall directly on that would split it into a
+       bunch of 4- and 2-digit fragments that never reach 15 digits, which
+       made the OCR fallback fail every time.
+    2) The raw payload from decode_barcode() sometimes carries a "420" + 5-digit
+       destination ZIP GS1 prefix, e.g. "420543029200190393549016031999" -
+       "42054302" = 420 + ZIP 54302, and "9200190393549016031999" after that is
+       the actual tracking number. Just grabbing "the longest digit run" used
+       to include that prefix too, adding 8 extra digits to the number. So we
+       strip that prefix first, then filter by length.
     """
     s = re.sub(r'(?<=\d)\s+(?=\d)', '', s)
     nums = re.findall(r'\d+', s)
@@ -80,14 +75,13 @@ def extract_tracking_from_str(s: str):
     return max(candidates, key=len)
 
 
-def get_tracking_from_label_page(page, page_index=None):
-    """标签页是图片，没有文字层，需要渲染成图片再解码条码拿 tracking number"""
-    # 分辨率从 200 提到 300，条码更清晰，decode_barcode 直接解码成功率更高，
-    # 减少对下面 OCR 兜底的依赖。
+def get_tracking_from_label_page(page, page_index=None, log=print):
+    """A label page is an image with no text layer, so we render it to an
+    image and decode the barcode to get the tracking number."""
     im = page.to_image(resolution=300)
-    pil_img = im.original  # PIL.Image 对象
+    pil_img = im.original  # PIL.Image object
 
-    # 方案一：直接解码条码（准确、快）
+    # Plan A: decode the barcode directly (accurate and fast)
     results = decode_barcode(pil_img)
     for r in results:
         data = r.data.decode('utf-8', errors='ignore')
@@ -95,7 +89,7 @@ def get_tracking_from_label_page(page, page_index=None):
         if t:
             return t
 
-    # 方案二：条码解码失败时，OCR 识别条码下方印刷的数字兜底
+    # Plan B: if barcode decoding fails, OCR the printed digits below the barcode
     ocr_text = pytesseract.image_to_string(pil_img)
     m = re.search(r'TRACKING[^\n]*\n+([\d \n]{10,60})', ocr_text, re.IGNORECASE)
     if m:
@@ -103,17 +97,20 @@ def get_tracking_from_label_page(page, page_index=None):
         if t:
             return t
 
-    # 方案三：如果没有 "TRACKING" 关键字定位，退而求其次在全文里找长数字串
+    # Plan C: no "TRACKING" keyword found - fall back to the longest digit run
+    # anywhere in the OCR text
     t = extract_tracking_from_str(ocr_text)
     if t:
         return t
 
-    print(f"  [WARN] 标签页{'' if page_index is None else f' #{page_index}'} 条码解码和 OCR 都没找到 tracking number")
+    log(f"  [WARN] label page{'' if page_index is None else f' #{page_index}'}: "
+        f"both barcode decoding and OCR failed to find a tracking number")
     return None
 
 
 def parse_order_page(text):
-    """从订单详情页文字里提取 Order ID / Qty Total / 商品明细 / (如果有的话)Tracking"""
+    """Extract Order ID / Qty Total / line items / (if present) tracking
+    number from an order-detail page's text."""
     m = re.search(r'Order ID:\s*(\d+)', text)
     if not m:
         return None
@@ -122,19 +119,22 @@ def parse_order_page(text):
     qm = re.search(r'Qty Total:\s*(\d+)', text)
     qty_total = int(qm.group(1)) if qm else 0
 
-    # 有的订单页模板里 tracking number 直接就是文字，比如
-    # "Tracking number:9200190393549015971999"，这种直接读文字最准，优先用。
+    # Some order-page templates print the tracking number as plain text, e.g.
+    # "Tracking number:9200190393549015971999" - reading the text directly is
+    # the most reliable source, so it's preferred when available.
     #
-    # 关键修复：pdfplumber 提取文字时，长数字串可能被自动换行拆成两截，
-    # 比如 "...9719" 后面跟着单独一行的 "9"。原来的 \d{15,25} 不跨行匹配，
-    # 遇到换行会直接截断，导致丢最后一位。
-    # 这里改成先跨行（re.DOTALL）抓一段字符，在遇到下一个已知字段名之前
-    # 停止，再统一清洗成纯数字。
+    # Important fix: when pdfplumber extracts text, a long digit string can get
+    # auto-wrapped across a line break - e.g. "...9719" followed by a lone "9"
+    # on the next line. The original \d{15,25} pattern doesn't match across
+    # lines, so it would get cut off and drop the last digit.
+    # This grabs a chunk across lines (re.DOTALL), stops before the next known
+    # field name, then strips it down to digits only.
     tracking = None
     tm = re.search(r'Tracking\s*number:\s*(.{0,40})', text, re.DOTALL)
     if tm:
         chunk = tm.group(1)
-        # 遇到下一个字段/表头就切断，避免把商品明细也当成数字来源
+        # Cut off at the next field/header so product details don't get
+        # swept in as part of the number
         chunk = re.split(r'Product Name|Order ID|Buyer|Created Time|In transit by', chunk)[0]
         digits = re.sub(r'\D', '', chunk)
         if 15 <= len(digits) <= 25:
@@ -149,10 +149,10 @@ def parse_order_page(text):
     return oid, sorted(items), qty_total, tracking
 
 
-def parse_one_pdf(pdf_path):
-    """解析单个 PDF，返回该文件里的 orders 字典"""
+def parse_one_pdf(pdf_path, log=print):
+    """Parse a single PDF and return the orders dict found in it."""
     orders = {}
-    pending_tracking = None  # 上一张标签页解码出来的 tracking，还没配对订单页
+    pending_tracking = None  # tracking decoded from the previous label page, not yet matched to an order
 
     with pdfplumber.open(pdf_path) as pdf:
         for i, page in enumerate(pdf.pages):
@@ -163,21 +163,28 @@ def parse_one_pdf(pdf_path):
                 result = parse_order_page(text)
                 if result:
                     oid, items, qty_total, tracking_from_text = result
-                    # 优先用订单页文字里自带的 tracking；
-                    # 如果这页是空白模板没有 tracking，就用前一张标签页图片解出来的号码兜底
+                    # Prefer the tracking number embedded in the order page's
+                    # text; if this is a blank template with no tracking, fall
+                    # back to the number decoded from the previous label page
                     final_tracking = tracking_from_text or pending_tracking
 
                     if oid in orders:
-                        # 【修复】同一个 Order ID 已经出现过 —— 说明商品行太多，
-                        # 这个订单的详情被拆成了好几页 PDF，而每一页的页脚
-                        # （Buyer ID 那一行）也印着 "Order ID:"，所以续页会
-                        # 被再次判定为订单页，重新解析一次。
-                        # 原来的写法是 orders[oid] = {...} 整体覆盖，续页上
-                        # 通常没有 "Tracking number:" 字样、也没有 "Qty Total:"，
-                        # 于是第一页解出来的 tracking 会被续页的空值冲掉，
-                        # 导致这单最终显示"无 tracking"。
-                        # 这里改成合并：商品行拼接，tracking / qty_total
-                        # 谁非空(非零)就采用谁，不用空值覆盖已有的有效值。
+                        # [Fix] Same Order ID seen again - this means the item
+                        # list was long enough that the order details spilled
+                        # onto multiple PDF pages, and each page's footer (the
+                        # Buyer ID line) also prints "Order ID:", so the
+                        # continuation page gets misclassified as another order
+                        # page and re-parsed.
+                        # The original code just did orders[oid] = {...},
+                        # overwriting everything - continuation pages usually
+                        # have no "Tracking number:" text and no "Qty Total:",
+                        # so the tracking number found on the first page would
+                        # get wiped out by the continuation page's empty value,
+                        # making the order show up as "no tracking" at the end.
+                        # This merges instead: concatenate the item lists, and
+                        # only take a non-empty/non-zero value for tracking /
+                        # qty_total - never overwrite a valid existing value
+                        # with an empty one.
                         existing = orders[oid]
                         existing['items'] = sorted(existing['items'] + items)
                         if qty_total:
@@ -190,32 +197,41 @@ def parse_one_pdf(pdf_path):
                             'tracking': final_tracking,
                             'qty_total': qty_total,
                         }
-                pending_tracking = None  # 配对完就清空，避免误用到下一单
+                pending_tracking = None  # clear once matched, so it isn't reused for the next order
             else:
-                # 标签页（没有 "Order ID:" 文字，通常就是纯图片）
-                tracking = get_tracking_from_label_page(page, page_index=i)
+                # Label page (no "Order ID:" text, usually just an image)
+                tracking = get_tracking_from_label_page(page, page_index=i, log=log)
                 if tracking:
                     pending_tracking = tracking
-                # 如果这页解不出条码，也不清空 pending_tracking，
-                # 防止有的标签跨了不止一页导致漏配（一般用不上，双保险）
+                # If the barcode can't be decoded, don't clear pending_tracking -
+                # in case a label spans more than one page (rarely needed, but
+                # cheap insurance)
 
     return orders
 
 
-def parse_many(pdf_paths):
-    """依次解析多个 PDF，合并成一份 orders 字典。
-    如果不同文件里出现相同 Order ID（比如同一批订单不小心导出重复了），
-    会打印警告并保留后面文件里的那份，不会静默覆盖导致数据对不上。"""
+def parse_many(pdf_paths, log=print, progress=None):
+    """Parse multiple PDFs in order and merge them into one orders dict.
+    If the same Order ID shows up in more than one file (e.g. the same batch
+    got exported twice by mistake), log a warning and keep the record from
+    the later file rather than silently overwriting it, which could leave
+    the data inconsistent.
+
+    If given, progress(done, total) is called after each file finishes so
+    the caller (the UI) can drive a percentage progress bar."""
+    total = len(pdf_paths)
     all_orders = {}
-    for path in pdf_paths:
-        print(f"正在解析：{path}")
-        file_orders = parse_one_pdf(path)
+    for i, path in enumerate(pdf_paths, start=1):
+        log(f"Parsing: {path}")
+        file_orders = parse_one_pdf(path, log=log)
         for oid, o in file_orders.items():
             if oid in all_orders:
-                print(f"  警告：Order ID {oid} 在多个文件中重复出现，"
-                      f"已用来自 {os.path.basename(path)} 的记录覆盖之前的。")
+                log(f"  Warning: Order ID {oid} appears in more than one file - "
+                    f"using the record from {os.path.basename(path)} instead of the earlier one.")
             all_orders[oid] = o
-        print(f"  -> 该文件解析到 {len(file_orders)} 个订单")
+        log(f"  -> found {len(file_orders)} orders in this file")
+        if progress:
+            progress(i, total)
     return all_orders
 
 
@@ -224,14 +240,14 @@ def write_txt(orders, out_path):
     no_tracking = [oid for oid, o in orders.items() if not o['tracking']]
 
     with open(out_path, 'w', encoding='utf-8') as f:
-        f.write(f"订单总数：{len(orders)}\n")
-        f.write(f"总本数：{total_books}\n")
-        f.write(f"无 Tracking 的订单数：{len(no_tracking)}\n\n")
+        f.write(f"Total orders: {len(orders)}\n")
+        f.write(f"Total books: {total_books}\n")
+        f.write(f"Orders missing tracking: {len(no_tracking)}\n\n")
 
-        f.write("===== 订单明细（含 Tracking / 本数）=====\n")
+        f.write("===== Order details (with tracking / quantity) =====\n")
         for oid in sorted(orders):
             o = orders[oid]
-            f.write(f"\nOrder ID: {oid}  Tracking: {o['tracking']}  本数: {o['qty_total']}\n")
+            f.write(f"\nOrder ID: {oid}  Tracking: {o['tracking']}  Qty: {o['qty_total']}\n")
             for name, sku, seller_sku, price, qty in o['items']:
                 f.write(f"  {name} | {sku} | {seller_sku} | ${price} | {qty}\n")
 
@@ -244,15 +260,15 @@ def export_xlsx(orders, xlsx_path):
     ws.title = "Tracking"
 
     ws['A1'] = 'Tracking'
-    ws['B1'] = '本数'
+    ws['B1'] = 'Qty'
 
     row = 2
     for oid in sorted(orders):
         o = orders[oid]
         if not o['tracking']:
-            continue  # 没有 tracking 的订单跳过；如果想保留空白，把这两行删掉
+            continue  # skip orders with no tracking; delete these two lines to keep them as blanks instead
         cell = ws.cell(row=row, column=1, value=str(o['tracking']))
-        cell.number_format = '@'  # 强制文本格式，避免变成科学计数法
+        cell.number_format = '@'  # force text format so it doesn't turn into scientific notation
         ws.cell(row=row, column=2, value=o['qty_total'])
         row += 1
 
@@ -260,12 +276,252 @@ def export_xlsx(orders, xlsx_path):
     wb.save(xlsx_path)
 
 
-if __name__ == '__main__':
-    orders = parse_many(pdf_files)
-    total_books, no_tracking = write_txt(orders, OUT_PATH)
-    export_xlsx(orders, XLSX_PATH)
+# ====================== Everything below is the tkinter UI ======================
+# The core parsing logic (the functions above) is untouched. The UI only:
+#   1. Lets the user pick files / a folder via native OS dialogs
+#   2. Lets the user pick an output folder + output filename
+#   3. Runs parse_many() on a background thread so the UI doesn't freeze,
+#      streaming the log into a text box in real time
+#   4. Calls write_txt / export_xlsx once done - identical to the original
+#      command-line version
 
-    print(f"\n共处理 {len(pdf_files)} 个 PDF 文件")
-    print(f"已生成 {OUT_PATH}，共 {len(orders)} 个订单，{total_books} 本书")
-    print(f"已生成 {XLSX_PATH}")
-    print(f"其中 {len(no_tracking)} 个订单仍未匹配到 tracking number")
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Tracking Number Extractor")
+        self.geometry("900x760")
+        self.minsize(640, 520)
+
+        self.pdf_files = []          # full paths of the selected PDFs
+        self.selected_folder = None  # set when picked via "Select a folder", else None
+        self.out_dir = tk.StringVar(value=DEFAULT_OUT_DIR)
+        self.out_name = tk.StringVar(value=DEFAULT_OUT_NAME)
+        self.tesseract_cmd = tk.StringVar(value=DEFAULT_TESSERACT_CMD)
+
+        self._log_queue = queue.Queue()
+        self._progress_queue = queue.Queue()
+        self._build_ui()
+        self.after(100, self._poll_log_queue)
+        self.after(100, self._poll_progress_queue)
+
+    def _build_ui(self):
+        pad = {'padx': 10, 'pady': 6}
+
+        # --- Select PDFs ---
+        frame1 = ttk.LabelFrame(self, text="1. Select the PDFs to process")
+        frame1.pack(fill='x', **pad)
+
+        btn_row = ttk.Frame(frame1)
+        btn_row.pack(fill='x', padx=8, pady=6)
+        ttk.Button(btn_row, text="Select files (multiple)", command=self.pick_files).pack(side='left', padx=(0, 8))
+        ttk.Button(btn_row, text="Select a folder", command=self.pick_folder).pack(side='left', padx=(0, 8))
+        ttk.Button(btn_row, text="Clear selection", command=self.clear_files).pack(side='left')
+
+        self.file_count_label = ttk.Label(frame1, text="No files selected yet")
+        self.file_count_label.pack(anchor='w', padx=8, pady=(0, 4))
+
+        # Shows the full path of every selected PDF, so the user can verify
+        # exactly which files (and which folder) were picked before running.
+        list_row = ttk.Frame(frame1)
+        list_row.pack(fill='both', expand=True, padx=8, pady=(0, 8))
+        list_scroll = ttk.Scrollbar(list_row, orient='vertical')
+        self.file_listbox = tk.Listbox(
+            list_row, height=6, yscrollcommand=list_scroll.set, activestyle='none'
+        )
+        list_scroll.config(command=self.file_listbox.yview)
+        self.file_listbox.pack(side='left', fill='both', expand=True)
+        list_scroll.pack(side='left', fill='y')
+
+        # --- Output settings ---
+        frame2 = ttk.LabelFrame(self, text="2. Output settings")
+        frame2.pack(fill='x', **pad)
+
+        out_dir_row = ttk.Frame(frame2)
+        out_dir_row.pack(fill='x', padx=8, pady=6)
+        ttk.Label(out_dir_row, text="Output folder:", width=14).pack(side='left')
+        ttk.Entry(out_dir_row, textvariable=self.out_dir).pack(side='left', fill='x', expand=True, padx=(0, 8))
+        ttk.Button(out_dir_row, text="Browse…", command=self.pick_out_dir).pack(side='left')
+
+        out_name_row = ttk.Frame(frame2)
+        out_name_row.pack(fill='x', padx=8, pady=(0, 8))
+        ttk.Label(out_name_row, text="File name:", width=14).pack(side='left')
+        ttk.Entry(out_name_row, textvariable=self.out_name).pack(side='left', fill='x', expand=True)
+        ttk.Label(out_name_row, text="(generates .txt and .xlsx)").pack(side='left', padx=(8, 0))
+
+        # --- Tesseract path ---
+        frame3 = ttk.LabelFrame(self, text="3. Tesseract path (optional - leave blank if it's already on PATH)")
+        frame3.pack(fill='x', **pad)
+        tess_row = ttk.Frame(frame3)
+        tess_row.pack(fill='x', padx=8, pady=6)
+        ttk.Entry(tess_row, textvariable=self.tesseract_cmd).pack(side='left', fill='x', expand=True, padx=(0, 8))
+        ttk.Button(tess_row, text="Browse…", command=self.pick_tesseract).pack(side='left')
+
+        # --- Run ---
+        run_row = ttk.Frame(self)
+        run_row.pack(fill='x', **pad)
+        self.run_btn = ttk.Button(run_row, text="Start", command=self.start_processing)
+        self.run_btn.pack(side='left')
+        self.progress = ttk.Progressbar(run_row, mode='determinate', maximum=100, value=0)
+        self.progress.pack(side='left', fill='x', expand=True, padx=(10, 8))
+        self.progress_label = ttk.Label(run_row, text="0%", width=5, anchor='e')
+        self.progress_label.pack(side='left')
+
+        # --- Log ---
+        frame4 = ttk.LabelFrame(self, text="Log / results")
+        frame4.pack(fill='both', expand=True, **pad)
+        self.log_box = scrolledtext.ScrolledText(frame4, height=14, state='disabled', wrap='word')
+        self.log_box.pack(fill='both', expand=True, padx=8, pady=8)
+
+    # ---------- Pickers ----------
+
+    def pick_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select PDF files",
+            filetypes=[("PDF files", "*.pdf")],
+        )
+        if paths:
+            self.pdf_files = list(paths)
+            self.selected_folder = None
+            self._refresh_file_count()
+
+    def pick_folder(self):
+        folder = filedialog.askdirectory(title="Select a folder containing PDFs")
+        if not folder:
+            return
+        found = sorted(glob.glob(os.path.join(folder, '*.pdf')))
+        # Show the picked folder regardless of whether PDFs were found in it -
+        # previously an empty result left the old "No files selected yet"
+        # state on screen with no indication of which folder was even picked,
+        # making it look like the pick silently did nothing.
+        self.pdf_files = found
+        self.selected_folder = folder
+        self._refresh_file_count()
+        if not found:
+            messagebox.showwarning(
+                "No PDFs found",
+                f"No .pdf files found directly in:\n{folder}\n\n"
+                f"(Only the top level is checked, not subfolders.)"
+            )
+
+    def clear_files(self):
+        self.pdf_files = []
+        self.selected_folder = None
+        self._refresh_file_count()
+
+    def _refresh_file_count(self):
+        self.file_count_label.config(text=f"{len(self.pdf_files)} PDF file(s) selected")
+        # Repopulate the listbox: a folder pick collapses to a single summary
+        # line (the folder address) instead of listing every PDF inside it;
+        # an individual-files pick still lists each file's full path.
+        self.file_listbox.delete(0, 'end')
+        if self.selected_folder:
+            self.file_listbox.insert(
+                'end', f"{self.selected_folder}  ({len(self.pdf_files)} PDF files)"
+            )
+        else:
+            for p in self.pdf_files:
+                self.file_listbox.insert('end', p)
+
+    def pick_out_dir(self):
+        folder = filedialog.askdirectory(title="Select output folder")
+        if folder:
+            self.out_dir.set(folder)
+
+    def pick_tesseract(self):
+        path = filedialog.askopenfilename(title="Select the tesseract executable")
+        if path:
+            self.tesseract_cmd.set(path)
+
+    # ---------- Logging ----------
+
+    def log(self, msg):
+        # This gets called from the background thread. tkinter widgets can't
+        # be touched directly from another thread, so messages go into a
+        # queue and the main thread drains it on a timer via after().
+        self._log_queue.put(msg)
+
+    def _poll_log_queue(self):
+        while not self._log_queue.empty():
+            msg = self._log_queue.get_nowait()
+            self.log_box.config(state='normal')
+            self.log_box.insert('end', msg + "\n")
+            self.log_box.see('end')
+            self.log_box.config(state='disabled')
+        self.after(100, self._poll_log_queue)
+
+    def _report_progress(self, done, total):
+        # Called from the background thread (via parse_many's progress
+        # callback) - can't touch the ttk widgets directly from there, so
+        # just like log(), push onto a queue and let the main thread's
+        # after()-loop apply it.
+        percent = int(done * 100 / total) if total else 0
+        self._progress_queue.put(percent)
+
+    def _poll_progress_queue(self):
+        latest = None
+        while not self._progress_queue.empty():
+            latest = self._progress_queue.get_nowait()
+        if latest is not None:
+            self.progress['value'] = latest
+            self.progress_label.config(text=f"{latest}%")
+        self.after(100, self._poll_progress_queue)
+
+    # ---------- Run ----------
+
+    def start_processing(self):
+        if not self.pdf_files:
+            messagebox.showwarning("No files", "Please select the PDF files or a folder to process first.")
+            return
+        if not self.out_dir.get().strip():
+            messagebox.showwarning("No output folder", "Please select an output folder first.")
+            return
+
+        self.run_btn.config(state='disabled')
+        self.progress['value'] = 0
+        self.progress_label.config(text="0%")
+        self.log_box.config(state='normal')
+        self.log_box.delete('1.0', 'end')
+        self.log_box.config(state='disabled')
+
+        t = threading.Thread(target=self._run_job, daemon=True)
+        t.start()
+
+    def _run_job(self):
+        try:
+            if self.tesseract_cmd.get().strip():
+                pytesseract.pytesseract.tesseract_cmd = self.tesseract_cmd.get().strip()
+
+            out_dir = self.out_dir.get().strip()
+            out_name = re.sub(r'[\\/:*?"<>|]', "_", self.out_name.get().strip() or "tracking_result")
+            os.makedirs(out_dir, exist_ok=True)
+            txt_path = os.path.join(out_dir, f"{out_name}.txt")
+            xlsx_path = os.path.join(out_dir, f"{out_name}.xlsx")
+
+            orders = parse_many(self.pdf_files, log=self.log, progress=self._report_progress)
+            total_books, no_tracking = write_txt(orders, txt_path)
+            export_xlsx(orders, xlsx_path)
+
+            self.log("")
+            self.log(f"Processed {len(self.pdf_files)} PDF file(s)")
+            self.log(f"Wrote {txt_path} - {len(orders)} orders, {total_books} books")
+            self.log(f"Wrote {xlsx_path}")
+            self.log(f"{len(no_tracking)} order(s) still have no tracking number")
+
+            self.after(0, lambda: messagebox.showinfo(
+                "Done",
+                f"Total orders: {len(orders)}\nTotal books: {total_books}\nMissing tracking: {len(no_tracking)}\n\n"
+                f"Saved to:\n{txt_path}\n{xlsx_path}"
+            ))
+        except Exception as e:
+            self.log(f"[ERROR] {e}")
+            self.after(0, lambda: messagebox.showerror("Processing failed", str(e)))
+        finally:
+            self.after(0, self._job_finished)
+
+    def _job_finished(self):
+        self.run_btn.config(state='normal')
+
+
+if __name__ == '__main__':
+    app = App()
+    app.mainloop()
