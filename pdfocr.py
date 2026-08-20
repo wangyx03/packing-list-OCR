@@ -62,14 +62,27 @@ def extract_tracking_from_str(s: str):
        the actual tracking number. Just grabbing "the longest digit run" used
        to include that prefix too, adding 8 extra digits to the number. So we
        strip that prefix first, then filter by length.
+    3) Some carriers use alphanumeric tracking numbers with a letter prefix,
+       e.g. "GFUS01068417548874" - purely scanning for \\d+ runs would chop
+       off the leading letters and leave a digit run that's too short to pass
+       the length filter, silently dropping a real tracking number. So we also
+       collect alphanumeric runs (letters+digits) as candidates; the GS1 ZIP
+       stripping only applies to the pure-digit candidates since it's a
+       digits-only convention.
     """
-    s = re.sub(r'(?<=\d)\s+(?=\d)', '', s)
+    s = re.sub(r'(?<=[A-Za-z0-9])\s+(?=[A-Za-z0-9])', '', s)
     nums = re.findall(r'\d+', s)
+    alnum = re.findall(r'[A-Za-z0-9]+', s)
     candidates = []
     for n in nums:
         candidate = GS1_ZIP_PREFIX.sub('', n, count=1)
         if 15 <= len(candidate) <= 34:
             candidates.append(candidate)
+    for a in alnum:
+        # only consider ones that actually contain a letter - pure-digit runs
+        # are already covered (and better handled) by the loop above
+        if any(c.isalpha() for c in a) and 10 <= len(a) <= 34:
+            candidates.append(a)
     if not candidates:
         return None
     return max(candidates, key=len)
@@ -93,7 +106,17 @@ def get_tracking_from_label_page(page, page_index=None, log=print):
     ocr_text = pytesseract.image_to_string(pil_img)
     m = re.search(r'TRACKING[^\n]*\n+([\d \n]{10,60})', ocr_text, re.IGNORECASE)
     if m:
-        t = extract_tracking_from_str(m.group(1))
+        # [\d \n]{10,60} doesn't stop at a blank line, so on labels where the
+        # tracking number is followed (after a blank line) by another field
+        # that happens to start with a digit - e.g. a buyer nickname like
+        # "4everkei" - it kept reading into that field and glued the leading
+        # digit onto the end of the tracking number (22 real digits + a
+        # stray "4" = 23, which still passed the 15-34 length filter, so it
+        # silently produced a wrong-but-plausible-looking tracking number).
+        # Cut the captured block at the first blank line so only the
+        # tracking number's own lines are kept.
+        block = re.split(r'\n\s*\n', m.group(1), maxsplit=1)[0]
+        t = extract_tracking_from_str(block)
         if t:
             return t
 
@@ -128,7 +151,17 @@ def parse_order_page(text):
     # on the next line. The original \d{15,25} pattern doesn't match across
     # lines, so it would get cut off and drop the last digit.
     # This grabs a chunk across lines (re.DOTALL), stops before the next known
-    # field name, then strips it down to digits only.
+    # field name, then strips it down to alphanumeric only.
+    #
+    # Second fix: some orders ship via a carrier whose tracking numbers have a
+    # letter prefix, e.g. "GFUS01068417548874". The old code stripped
+    # everything but digits (re.sub(r'\D', '', chunk)), which chopped "GFUS"
+    # off and left only 14 digits - one short of the 15-digit minimum, so the
+    # order silently ended up with no tracking number at all. Now we strip
+    # whitespace/newlines instead of non-digits, so letter prefixes survive,
+    # and widen the length check to cover both the numeric-only case (15-25
+    # digits) and the shorter alphanumeric case (10+ chars with a letter in
+    # it, e.g. "GFUS" + 15 digits = 19 chars).
     tracking = None
     tm = re.search(r'Tracking\s*number:\s*(.{0,40})', text, re.DOTALL)
     if tm:
@@ -136,9 +169,11 @@ def parse_order_page(text):
         # Cut off at the next field/header so product details don't get
         # swept in as part of the number
         chunk = re.split(r'Product Name|Order ID|Buyer|Created Time|In transit by', chunk)[0]
-        digits = re.sub(r'\D', '', chunk)
-        if 15 <= len(digits) <= 25:
-            tracking = digits
+        cleaned = re.sub(r'[^A-Za-z0-9]', '', chunk)
+        if 15 <= len(cleaned) <= 25:
+            tracking = cleaned
+        elif 10 <= len(cleaned) <= 25 and any(c.isalpha() for c in cleaned):
+            tracking = cleaned
 
     items = []
     for line in text.splitlines():
